@@ -87,18 +87,24 @@ class BrineDriftGateService:
         """Current cross-batch baseline silica scaling index."""
         return self._baseline_silica_ema
 
+    @property
+    def history_count(self) -> int:
+        """Number of cross-batch baseline updates applied since the last fence reset."""
+        return self._history_count
+
     def reset_fence(
         self,
         *,
         calibration_version: int,
         fence_epoch: int,
         baseline_silica_ema: float = 0.15,
+        history_count: int = 0,
     ) -> None:
         """Reset cross-batch drift state after a ledger rollback or retraction."""
         self._calibration_version = calibration_version
         self._fence_epoch = fence_epoch
         self._baseline_silica_ema = baseline_silica_ema
-        self._history_count = 0
+        self._history_count = history_count
 
     def _check_fence(self, calibration_version: int, fence_epoch: int) -> None:
         if fence_epoch != self._fence_epoch:

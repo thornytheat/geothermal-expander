@@ -61,8 +61,40 @@ class CommitReceipt:
 
 
 @dataclass(frozen=True, slots=True)
+class CommitRecord:
+    """An active (non-superseded) committed batch in generation order.
+
+    Used to replay committed periods after a wellhead retraction without
+    re-reading the raw telemetry upstream.
+    """
+
+    generation: int
+    fence_epoch: int
+    calibration_version: int
+    sample_keys: tuple[str, ...]
+    samples_payload: tuple[dict[str, Any], ...]
+    active_sample_count: int
+    state_digest: str
+
+
+@dataclass(frozen=True, slots=True)
+class CalibrationCorrection:
+    """Corrected calibration state for one already-issued generation."""
+
+    generation: int
+    weights: tuple[float, ...]
+    active_sample_count: int
+    state_digest: str
+
+
+@dataclass(frozen=True, slots=True)
 class RetractionRecord:
-    """Audit record for a retracted wellhead shard or sample key."""
+    """Audit record for a retracted wellhead shard or sample key.
+
+    ``idempotent_replay`` is ``True`` when an identical retraction was already
+    effective for the same calibration version and therefore was not applied a
+    second time (no new generation, no fence-epoch bump).
+    """
 
     retraction_id: int
     target_key: str
@@ -70,6 +102,26 @@ class RetractionRecord:
     applied_generation: int
     fence_epoch: int
     created_at_ms: int
+    calibration_version: int = 1
+    idempotent_replay: bool = False
+    recompute_from_generation: int | None = None
+    reused_generations: tuple[int, ...] = ()
+    corrections: tuple[CalibrationCorrection, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the retraction audit record to a JSON-safe mapping."""
+        return {
+            "retraction_id": self.retraction_id,
+            "target_key": self.target_key,
+            "reason": self.reason,
+            "applied_generation": self.applied_generation,
+            "fence_epoch": self.fence_epoch,
+            "calibration_version": self.calibration_version,
+            "idempotent_replay": self.idempotent_replay,
+            "recompute_from_generation": self.recompute_from_generation,
+            "reused_generations": list(self.reused_generations),
+            "corrected_generations": [c.generation for c in self.corrections],
+        }
 
 
 @dataclass(frozen=True, slots=True)

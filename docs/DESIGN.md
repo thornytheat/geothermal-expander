@@ -51,6 +51,9 @@ Shard confidence scores are normalized by subtracting the maximum scaled score i
 ### 3.5 Generation-Fenced Micro-Batch Accumulation (`rotor_grad_step` & `orc_ckpt_ledger`)
 Per-sample weighted gradients are staged in exact `Decimal` form keyed by canonical sample identifier. Flushing reduces coordinates via balanced pairwise trees prior to L2 norm clipping and thermally decayed weight updates. Both the drift gate and gradient accumulator track the ledger's monotonic `(generation, fence_epoch)` pair. Any rollback or late retraction increments `fence_epoch` inside a `BEGIN IMMEDIATE` SQLite transaction and forces downstream modules to discard staged gradients and reset drift baselines.
 
+### 3.6 Retroactive Period Reconciliation (`pipeline` + `orc_ckpt_ledger`)
+A late wellhead retraction no longer folds every historic sample into a single monolithic recompute. The pipeline replays the committed periods one at a time from the payloads stored in `well_commits`, excluding all wells currently retracted, exactly as a fresh pipeline would have aggregated the surviving batches. Periods whose calibration is byte-for-byte unchanged are marked reusable; from the first divergent period onward the corrected weights are written back into `orc_generations` and the pre-retraction values are archived in `calibration_corrections`. This keeps the wellhead summary and the calibration ledger consistent at every period while localising downstream recomputation to `recompute_from_generation`. A retry under an unchanged calibration version is applied at most once; a rollback past a retraction reverts both the retraction row and its archived corrections, restoring summary and calibration to the same period.
+
 ## 4. Phase-2 Extension Opportunities
 
 1. **Incremental Tree Checkpointing**: Persist intermediate per-wellhead canonical subtree digests in SQLite so multi-day rolling retractions only re-reduce affected wellheads.

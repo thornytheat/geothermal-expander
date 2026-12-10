@@ -50,8 +50,8 @@ The standard-library `ThreadingHTTPServer` exposes the following JSON endpoints:
 - `GET /routes`: Lists all registered HTTP endpoints.
 - `POST /api/v1/wellheads/commit`: Submits a telemetry lot with optional optimistic `expected_generation` and `expected_fence_epoch` fencing.
 - `GET /api/v1/generations/state`: Returns synchronized ledger, drift gate, reducer, and model weight state.
-- `POST /api/v1/generations/rollback`: Restores an earlier generation, increments the monotonic fence epoch, and clears downstream staged accumulators.
-- `POST /api/v1/reconcile/retract`: Retracts a late or faulty wellhead shard or sample key and deterministically recomputes aligned weights.
+- `POST /api/v1/generations/rollback`: Restores an earlier generation, increments the monotonic fence epoch, clears downstream staged accumulators, and reverts retractions applied after the target so summary and calibration return to the same period.
+- `POST /api/v1/reconcile/retract`: Retracts a late or faulty wellhead shard or sample key, replaying each committed period as if the well was never ingested, reporting which issued periods are reusable and which period downstream must recompute from.
 
 ## Roadmap & Extension Points
 

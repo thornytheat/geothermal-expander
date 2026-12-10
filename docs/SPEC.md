@@ -38,6 +38,14 @@ Each sample submitted to `POST /api/v1/wellheads/commit` or loaded from `sample_
   - `retraction_id INTEGER PRIMARY KEY AUTOINCREMENT`
   - `target_key TEXT NOT NULL` (either `well_id` or `well_id:timestamp_ms:sample_seq`)
   - `reason`, `applied_generation`, `fence_epoch`, `created_at_ms`
+  - `calibration_version INTEGER NOT NULL DEFAULT 1` (calibration in force when applied)
+  - `recompute_from_generation INTEGER` (first already-issued period whose calibration changed; `NULL` when all periods were reusable)
+  - `reverted INTEGER NOT NULL DEFAULT 0` (set when a rollback undoes the retraction)
+- `calibration_corrections`:
+  - `correction_id INTEGER PRIMARY KEY AUTOINCREMENT`, `retraction_id`, `generation`
+  - `original_*` / `corrected_*` snapshots of weights, sample count, digest, metadata and status
+  - `reverted INTEGER NOT NULL DEFAULT 0`
+  - Preserves the pre-retraction calibration of each retroactively corrected generation so a later rollback can restore it exactly. Added by an in-place schema migration; existing ledger files are upgraded on open.
 
 ## 3. HTTP Endpoint Specifications
 
@@ -69,15 +77,18 @@ Request JSON:
 - `409 Conflict`: Stale `expected_generation` / `expected_fence_epoch`, stale `calibration_version`, or reused `batch_key` with mismatched payload digest.
 
 ### `GET /api/v1/generations/state`
-Returns `200 OK` with current generation, fence epoch, weights, active sample count, drift gate baseline, retracted keys, and current reduction summary.
+Returns `200 OK` with current generation, fence epoch, weights, active sample count, drift gate baseline, retracted keys, the first period to recompute downstream (`recompute_from_generation`), and current reduction summary.
 
 ### `POST /api/v1/generations/rollback`
 Request JSON: `{"target_generation": 0, "reason": "operator_rollback"}`.
-Returns `200 OK` with `rollback` receipt and resynchronized `state`.
+Returns `200 OK` with `rollback` receipt and resynchronized `state`. Retractions applied after `target_generation` are reverted (corrected periods restored to their pre-retraction calibration) so the wellhead summary and the calibration ledger return to the same period.
 
 ### `POST /api/v1/reconcile/retract`
 Request JSON: `{"target_key": "WH-N01", "reason": "late_sensor_fault"}`.
-Returns `200 OK` with `retraction` record and deterministically recomputed `state`.
+- Recomputes every active period as if the target well had never been ingested; each already-issued period is corrected in place rather than only the latest.
+- The `reconcile` block reports `reusable_generations` (issued periods whose calibration is unchanged), `recompute_from_generation` (first period downstream consumers must recompute) and `corrected_generations`.
+- Retrying the same retraction under an unchanged calibration version is idempotent: no new generation or fence-epoch bump. If a later period carrying the well was committed in between, the retry corrects that period too.
+- Returns `200 OK` with `retraction` record, `reconcile` decision and deterministically recomputed `state`.
 
 ## 4. CLI Subcommands
 

@@ -75,6 +75,10 @@ class ExpanderAlignmentPipeline:
     def current_state(self) -> dict[str, Any]:
         """Return synchronized state across ledger, drift gate, reducer, and stepper."""
         snap = self._ledger.current_snapshot()
+        retractions = self._ledger.list_retractions()
+        last_effective = next(
+            (row for row in reversed(retractions) if not int(row["reverted"])), None
+        )
         return {
             "generation": snap.generation,
             "fence_epoch": snap.fence_epoch,
@@ -88,6 +92,11 @@ class ExpanderAlignmentPipeline:
             "stepper_staged_count": self._stepper.staged_count,
             "baseline_silica_ema": round(self._gate.baseline_silica_ema, 8),
             "retracted_keys": sorted(self._ledger.list_retracted_keys()),
+            "recompute_from_generation": (
+                None
+                if last_effective is None
+                else last_effective["recompute_from_generation"]
+            ),
             "reduction": self._reducer.reduce_current().to_dict(),
         }
 
@@ -192,7 +201,11 @@ class ExpanderAlignmentPipeline:
     def rollback_generation(
         self, target_generation: int, reason: str = "operator_rollback"
     ) -> dict[str, Any]:
-        """Roll back ledger and isolate all downstream accumulators and drift gates."""
+        """Roll back ledger and isolate all downstream accumulators and drift gates.
+
+        Retractions applied after the target generation are reverted inside the ledger
+        so the wellhead summary and the calibration ledger return to the same period.
+        """
         rb = self._ledger.rollback_to_generation(target_generation, reason=reason)
         snap = self._ledger.current_snapshot()
         self._gate.reset_fence(calibration_version=snap.calibration_version, fence_epoch=snap.fence_epoch)
@@ -209,59 +222,169 @@ class ExpanderAlignmentPipeline:
             "state": self.current_state(),
         }
 
+    @staticmethod
+    def _matches_target(payload: dict[str, Any], target_keys: set[str]) -> bool:
+        key = f"{payload['well_id']}:{payload['timestamp_ms']}:{payload['sample_seq']}"
+        return payload["well_id"] in target_keys or key in target_keys
+
+    def _replay_periods(
+        self, target_key: str, *, threshold: float = 1e-12
+    ) -> dict[str, Any]:
+        """Recompute every active period as if the target wells were never ingested.
+
+        Replays from the committed payloads already stored in the ledger (which still
+        hold the full telemetry, including retracted wells), so prior retractions must
+        be excluded alongside the new target. Periods are replayed one at a time in
+        generation order to mirror a fresh pipeline over the remaining batches; this
+        avoids a monolithic full recompute downstream.
+        """
+        batches = self._ledger.list_committed_batches()
+        excluded = set(self._ledger.list_retracted_keys())
+        excluded.add(target_key)
+        if not batches:
+            return {
+                "corrections": [],
+                "reusable_generations": [],
+                "recompute_from_generation": None,
+                "final_weights": self._initial_weights,
+                "final_sample_count": 0,
+                "final_metadata": {},
+                "baseline_silica_ema": 0.15,
+                "history_count": 0,
+            }
+
+        first_gen = batches[0].generation
+        base_weights = self._initial_weights
+        base_cal = 1
+        if first_gen > 0:
+            base_snap = self._ledger.get_snapshot(first_gen - 1)
+            base_weights = base_snap.weights
+            base_cal = base_snap.calibration_version
+        epoch = self._ledger.current_snapshot().fence_epoch
+
+        replay_gate = BrineDriftGateService(calibration_version=base_cal, fence_epoch=epoch)
+        weights = tuple(float(w) for w in base_weights)
+        corrections: list[tuple[int, tuple[float, ...], int, dict[str, Any]]] = []
+        reusable: list[int] = []
+        recompute_from: int | None = None
+        last_active_count = int(self._ledger.current_snapshot().active_sample_count)
+        for record in batches:
+            payloads = [
+                item
+                for item in record.samples_payload
+                if not self._matches_target(item, excluded)
+            ]
+            active = [parse_wellhead_sample(item) for item in payloads]
+            last_active_count = len(active)
+
+            reduction = ScrewShardReducer().reduce_samples(active)
+            moments = self._norm.fit_moments(active)
+            vectors = self._norm.transform_samples(active, moments)
+            decision = replay_gate.evaluate_shards(
+                reduction,
+                moments,
+                calibration_version=record.calibration_version,
+                fence_epoch=epoch,
+                update_baseline=False,
+            )
+            shadow = RotorGradientStepper(
+                initial_weights=weights, generation=record.generation, fence_epoch=epoch
+            )
+            for idx in range(0, len(vectors), 2):
+                shadow.accumulate_micro_batch(
+                    vectors[idx : idx + 2],
+                    decision,
+                    generation=record.generation,
+                    fence_epoch=epoch,
+                )
+            outcome = shadow.flush_step(generation=record.generation, fence_epoch=epoch)
+            weights = outcome.updated_weights
+            replay_gate.evaluate_shards(
+                reduction,
+                moments,
+                calibration_version=record.calibration_version,
+                fence_epoch=epoch,
+                update_baseline=True,
+            )
+
+            original = self._ledger.get_snapshot(record.generation)
+            unchanged = (
+                len(active) == original.active_sample_count
+                and len(weights) == len(original.weights)
+                and all(
+                    abs(a - b) <= threshold for a, b in zip(weights, original.weights)
+                )
+            )
+            if unchanged:
+                reusable.append(record.generation)
+            else:
+                if recompute_from is None:
+                    recompute_from = record.generation
+                meta = dict(original.metadata)
+                meta.update(
+                    {
+                        "retracted_key": target_key,
+                        "recompute_from_generation": recompute_from,
+                    }
+                )
+                corrections.append((record.generation, weights, len(active), meta))
+
+        return {
+            "corrections": corrections,
+            "reusable_generations": reusable,
+            "recompute_from_generation": recompute_from,
+            "final_weights": weights,
+            "final_sample_count": last_active_count,
+            "final_metadata": {
+                "retracted_key": target_key,
+                "recompute_from_generation": recompute_from,
+                "reused_generations": reusable,
+            },
+            "baseline_silica_ema": replay_gate.baseline_silica_ema,
+            "history_count": replay_gate.history_count,
+        }
+
     def retract_wellhead(
         self, target_key: str, reason: str = "late_wellhead_retraction"
     ) -> dict[str, Any]:
-        """Retract a late/faulty wellhead or sample key and deterministically recompute."""
+        """Retract a late/faulty wellhead or sample key and deterministically recompute.
+
+        Already-issued periods are corrected in place so each period matches a
+        period-by-period recompute as if the well had never been ingested. Retrying
+        the same retraction under an unchanged calibration version is applied once.
+        """
         snap = self._ledger.current_snapshot()
-        filtered = [
-            parse_wellhead_sample(item)
-            for item in self._ledger.list_active_sample_payloads()
-            if item["well_id"] != target_key
-            and f"{item['well_id']}:{item['timestamp_ms']}:{item['sample_seq']}" != target_key
-        ]
-        reduction = ScrewShardReducer().reduce_samples(filtered)
-        moments = self._norm.fit_moments(filtered)
-        vectors = self._norm.transform_samples(filtered, moments)
-
-        next_epoch = snap.fence_epoch + 1
-        fresh_gate = BrineDriftGateService(
-            calibration_version=snap.calibration_version, fence_epoch=next_epoch
-        )
-        decision = fresh_gate.evaluate_shards(
-            reduction, moments, calibration_version=snap.calibration_version, fence_epoch=next_epoch
-        )
-        fresh_stepper = RotorGradientStepper(
-            initial_weights=self._initial_weights, generation=0, fence_epoch=next_epoch
-        )
-        fresh_stepper.accumulate_micro_batch(vectors, decision, generation=0, fence_epoch=next_epoch)
-        recomputed = fresh_stepper.flush_step(generation=0, fence_epoch=next_epoch)
-
-        record = self._ledger.record_retraction(
+        plan = self._replay_periods(target_key)
+        record = self._ledger.apply_generation_corrections(
             target_key=target_key,
             reason=reason,
-            recomputed_weights=recomputed.updated_weights,
-            recomputed_sample_count=len(filtered),
+            corrections=plan["corrections"],
             calibration_version=snap.calibration_version,
+            recompute_from_generation=plan["recompute_from_generation"],
+            final_weights=plan["final_weights"],
+            final_sample_count=plan["final_sample_count"],
+            final_metadata=plan["final_metadata"],
         )
         new_snap = self._ledger.current_snapshot()
         self._gate.reset_fence(
             calibration_version=new_snap.calibration_version,
             fence_epoch=new_snap.fence_epoch,
-            baseline_silica_ema=fresh_gate.baseline_silica_ema,
+            baseline_silica_ema=plan["baseline_silica_ema"],
+            history_count=plan["history_count"],
         )
         self._stepper.reset_from_snapshot(new_snap)
         self._rebuild_reducer_from_ledger()
         return {
-            "retraction": {
-                "retraction_id": record.retraction_id,
-                "target_key": record.target_key,
-                "reason": record.reason,
-                "applied_generation": record.applied_generation,
-                "fence_epoch": record.fence_epoch,
+            "retraction": record.to_dict(),
+            "reconcile": {
+                "reusable_generations": list(plan["reusable_generations"]),
+                "recompute_from_generation": plan["recompute_from_generation"],
+                "corrected_generations": [c[0] for c in plan["corrections"]],
+                "idempotent_replay": record.idempotent_replay,
             },
             "state": self.current_state(),
         }
+
 
     def run_fault_replay(
         self, samples: Sequence[WellheadSample], *, window_cutoff_ms: int
